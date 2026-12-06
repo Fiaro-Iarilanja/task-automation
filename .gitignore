@@ -1,0 +1,6 @@
+node_modules/
+.pr-social-cli/
+storage-state.json
+worker-state.json
+*.log
+.env
