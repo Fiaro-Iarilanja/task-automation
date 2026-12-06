@@ -38,5 +38,3 @@ Test
 
   npm test
   node --check src/cli.js
-
-Do not commit credentials, Chrome profile directories, cookies, session state, or .env files.
