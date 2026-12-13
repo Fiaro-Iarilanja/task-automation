@@ -22,17 +22,30 @@ Run worker
 
 Behavior
 
-- Selects available Instagram follow task through PR.SOCIAL website UI.
+- Selects a random available Instagram follow task through PR.SOCIAL website UI (never always the top one).
+- Matches PR.SOCIAL UI labels in both English and Indonesian (Start/Mulai, Check my follow/Periksa follow saya, Task in progress/Sedang dikerjakan).
+- Skips tasks that are not follow tasks, have no target, or have 0 places left.
+- Reads the site's own answer when taking a task: if the last place was just taken, the task was
+  closed, or it is already claimed, that id is blacklisted for a while and another task is picked.
+- If a task is still in progress from an earlier run, it is finished from My tasks first.
 - Starts task, follows target only when not already followed.
 - Treats Diikuti, Mengikuti, Following, Requested, and Diminta as completed Instagram state.
-- Waits before PR.SOCIAL verification.
-- Retries verification up to five times, only while task remains active.
-- Moves to next task only after PR.SOCIAL no longer reports prior task as active.
+- Waits a randomized delay before each PR.SOCIAL verification attempt and reads the site's answer
+  (paid, sent for review, too fast, busy, follow not found, rejected, closed) instead of guessing.
+- Retries verification up to nine times while the task stays active.
+- Every wait is humanized: delays are randomized around the configured value, plus an occasional
+  longer break, so a run does not behave like a metronome.
+- Site limits (hourly/daily), a paused network or a restricted account pause task taking instead of
+  failing in a loop.
 
 Parameters
 
 - --delay-ms: minimum delay between completed tasks. Minimum 2000. Recommended 60000 or higher.
-- --verification-delay-ms: delay before each PR.SOCIAL verification attempt. Minimum 5000. Recommended 15000 or higher.
+  Each pause is this value plus a random tail (10-50%) and a 15% chance of an extra 15-60 s break.
+- --verification-delay-ms: delay before each PR.SOCIAL verification attempt. Minimum 5000.
+  Recommended 15000 or higher. Randomized by about -25% to +70%.
+- --max-tasks: stop after that many completed tasks. 0 (default) runs until stopped. Useful for a
+  controlled test run: node src/cli.js worker --cdp http://127.0.0.1:9222 --max-tasks 1
 
 Test
 

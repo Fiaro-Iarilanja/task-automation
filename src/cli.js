@@ -5,7 +5,9 @@ const path = require('node:path');
 const readline = require('node:readline/promises');
 const { stdin, stdout } = require('node:process');
 const { chromium } = require('playwright');
-const { parseCookieJson, selectInstagramFollowTask, computeWait, readState, writeState, sleep, targetFromTask } = require('./core');
+const { parseCookieJson, computeWait, readState, writeState, sleep, targetFromTask,
+  randInt, humanWait, chance, summarizeRows, pickTask, markDead, pruneDead, isFollowLabel,
+  classifyStartError, classifyCheckResult, classifyDetail } = require('./core');
 
 const HOME = path.join(os.homedir(), '.pr-social-cli');
 const STORAGE = path.join(HOME, 'storage-state.json');
@@ -17,12 +19,15 @@ function usage() {
   console.log(`Usage:
   node src/cli.js login
   node src/cli.js login --cookie-file <storage-state.json|cookies.json>
-  node src/cli.js worker [--delay-ms 2000] [--verification-delay-ms 5000]
-  node src/cli.js worker --cdp http://127.0.0.1:9222 [--delay-ms 2000] [--verification-delay-ms 5000]
+  node src/cli.js worker [--delay-ms 2000] [--verification-delay-ms 5000] [--max-tasks 0]
+  node src/cli.js worker --cdp http://127.0.0.1:9222 [--delay-ms 2000] [--verification-delay-ms 5000] [--max-tasks 0]
 
 Default login opens browser and asks username/password, then saves session only.
 Cookie file mode accepts Playwright storageState JSON, or a JSON array of cookies.
 CDP mode attaches to Chrome you opened and logged into manually; no cookie file is used.
+--max-tasks stops after that many completed tasks (0 = run until stopped).
+Delays are humanized: each wait is randomized around the given value, and a
+randomly chosen task is taken instead of always the top one.
 Worker uses visible website UI only. It does not bypass CAPTCHA, challenges, or rate limits.`);
 }
 function ensureHome() { fs.mkdirSync(HOME, { recursive: true }); }
@@ -107,7 +112,7 @@ async function getTasks(page) {
       const row = {
         id,
         network: e.dataset.network || e.dataset.net || (/(Instagram|Ikuti di Instagram)/i.test(text) ? 'instagram' : ''),
-        action: e.dataset.action || e.dataset.kind || (/Ikuti di Instagram|\\bfollow\\b/i.test(text) ? 'follow' : ''),
+        action: e.dataset.action || e.dataset.kind || (/Ikuti di Instagram|\bfollow\b/i.test(text) ? 'follow' : ''),
         target: e.dataset.url || e.querySelector('a[href*="instagram.com"]')?.href || username,
         text
       };
@@ -123,26 +128,82 @@ async function hasVisibleControlText(page, pattern) {
     const regex = new RegExp(source, 'i');
     return elements.some(element => {
       const style = window.getComputedStyle(element);
-      const text = (element.innerText || element.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+      const text = (element.innerText || element.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
       return style.display !== 'none' && style.visibility !== 'hidden' && element.getBoundingClientRect().width > 0 && regex.test(text);
     });
   }, pattern.source);
 }
 
-async function completeFollow(prPage, context, task, verificationDelay) {
-  const target = targetFromTask(task);
-  if (!target) throw new Error('Instagram follow task has no target URL');
-  const username = String(target).replace(/^@/, '').replace(/\/$/, '');
-  const url = /^https?:\/\//i.test(target) ? target : `https://www.instagram.com/${username}/`;
+// ---------- UI helpers -----------------------------------------------------------------
+async function pause(page, min, max) { await page.waitForTimeout(randInt(min, max)); }
+async function panelText(page) {
+  const tk = page.locator('.ov .tk').first();
+  if (!(await tk.count().catch(() => 0))) return '';
+  return (await tk.innerText().catch(() => '')) || '';
+}
+async function toastText(page) {
+  const toast = page.locator('#toast').first();
+  if (!(await toast.count().catch(() => 0))) return '';
+  return (await toast.textContent().catch(() => '')) || '';
+}
+async function visibleText(page) {
+  return `${await panelText(page)}\n${await toastText(page)}`.trim();
+}
+async function closeDetail(page) {
+  const close = page.locator('.ov .xbtn').first();
+  if (await close.isVisible().catch(() => false)) { await close.click().catch(() => {}); return; }
+  const overlay = page.locator('.ov').first();
+  if (await overlay.count().catch(() => 0)) await overlay.click({ position: { x: 4, y: 4 } }).catch(() => {});
+}
+async function openDetail(page, taskId) {
+  const row = page.locator(`button.trow[data-row="${String(taskId).replace(/"/g, '')}"]`).first();
+  if (!(await row.count().catch(() => 0))) return false;
+  if (await page.locator('.ov .tk').count().catch(() => 0)) await closeDetail(page);
+  await row.click().catch(() => {});
+  await pause(page, 500, 1300);
+  return !!(await page.locator('.ov .tk').count().catch(() => 0));
+}
+// Site answers to a start attempt (START_ERR): taken, closed, claimed, in progress, cooldown, limits…
+function startOutcome(code) {
+  if (['taken', 'closed', 'claimed', 'own-order', 'cooldown', 'gone'].includes(code)) return { outcome: 'skipped', reason: code };
+  if (['in-progress', 'daily', 'hourly', 'restricted', 'network-paused', 'level', 'no-account', 'not-main', 'pick-account'].includes(code)) return { outcome: 'blocked', reason: code };
+  return { outcome: 'failed', reason: code || 'start-failed' };
+}
+// Opens the task detail and starts it, answering the site's own errors instead of failing blind.
+async function startTask(prPage, task) {
+  if (!(await openDetail(prPage, task.id))) return { outcome: 'skipped', reason: 'gone' };
+  const detail = classifyDetail(await panelText(prPage));
+  if (!detail.follow) { await closeDetail(prPage); return { outcome: 'skipped', reason: 'not-follow' }; }
+  if (detail.places === 0) { await closeDetail(prPage); return { outcome: 'skipped', reason: 'taken' }; }
 
-  // PR.SOCIAL requires starting task before its target link becomes active.
-  const row = prPage.locator(`button.trow[data-row="${String(task.id).replace(/"/g, '')}"]`).first();
-  if (!(await row.count())) throw new Error(`Task row not found: ${task.id}`);
-  await row.click();
-  const start = prPage.getByRole('button', { name: /^Mulai/i }).first();
-  if (await start.isVisible().catch(() => false)) await start.click();
-  await prPage.waitForTimeout(500);
+  let answer = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const start = prPage.locator('.ov button[data-go="start"]').first();
+    if (!(await start.isVisible().catch(() => false))) break;
+    await start.click();
+    await pause(prPage, 900, 2000);
+    answer = classifyStartError(await visibleText(prPage));
+    if (!answer) return { outcome: 'started', detail };
+    if (answer === 'cooldown') {
+      const wait = randInt(4000, 9000);
+      console.log(`Site asked for a short pause before starting; waiting ${wait} ms`);
+      await prPage.waitForTimeout(wait);
+      continue;
+    }
+    await closeDetail(prPage);
+    return startOutcome(answer);
+  }
+  answer = classifyStartError(await visibleText(prPage));
+  if (answer) { await closeDetail(prPage); return startOutcome(answer); }
+  // No start button and no error: either the task was already started, or the panel is
+  // waiting for something else (for example the account picker). Only continue when the
+  // panel shows a running task.
+  const running = await prPage.locator('.ov button[data-go="apicheck"], .ov button[data-go="cancel"]').count().catch(() => 0);
+  if (!running) { await closeDetail(prPage); return { outcome: 'failed', reason: 'start-unknown' }; }
+  return { outcome: 'started', detail };
+}
 
+async function doInstagramFollow(context, username, url) {
   let igPage = context.pages().find(p => new RegExp(`instagram\\.com/${username}/?`, 'i').test(p.url()));
   if (!igPage) {
     igPage = await context.newPage();
@@ -150,7 +211,7 @@ async function completeFollow(prPage, context, task, verificationDelay) {
   }
   console.log(`Opening Instagram target: ${igPage.url()}`);
   await igPage.bringToFront();
-  await igPage.waitForTimeout(1200);
+  await igPage.waitForTimeout(randInt(900, 2100));
   if (/accounts\/login|challenge|checkpoint/i.test(igPage.url())) throw new Error('Instagram session expired or challenge required');
 
   const followingPattern = /^(Following|Requested|Mengikuti|Diminta|Diikuti)$/i;
@@ -164,57 +225,110 @@ async function completeFollow(prPage, context, task, verificationDelay) {
       throw new Error(`Instagram Follow button not found; URL: ${igPage.url()}; controls: ${controls.join(' | ')}`);
     }
     await follow.click();
-    await igPage.waitForTimeout(1200);
+    await igPage.waitForTimeout(randInt(900, 2000));
     const confirmed = await hasVisibleControlText(igPage, followingPattern);
     if (!confirmed) {
       const currentControls = await igPage.locator('button, [role="button"]').evaluateAll(elements => elements
         .map(e => (e.innerText || e.getAttribute('aria-label') || '').trim()).filter(Boolean).slice(0, 30));
       // Instagram may update the state asynchronously after the first response.
-      await igPage.waitForTimeout(2500);
+      await igPage.waitForTimeout(randInt(2000, 4000));
       if (!(await hasVisibleControlText(igPage, followingPattern))) {
         throw new Error(`Follow click was not confirmed; controls: ${currentControls.join(' | ')}`);
       }
     }
   }
+  return igPage;
+}
 
-  // Submit verification until PR.SOCIAL removes this task from the list.
-  await prPage.bringToFront();
-  const maxAttempts = 5;
-  console.log(`Waiting ${verificationDelay} ms before verification`);
-  await prPage.waitForTimeout(verificationDelay);
+// Submit the check until PR.SOCIAL answers: paid, sent for review, or an explicit failure.
+async function verifyTask(prPage, task, verificationDelay) {
+  const maxAttempts = 9;
+  let notFound = 0;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const check = prPage.locator('button[data-go="apicheck"], button').filter({ hasText: /Periksa follow saya/i }).first();
-    if (!(await check.isVisible().catch(() => false))) {
-      const row = prPage.locator(`button.trow[data-row="${String(task.id).replace(/"/g, '')}"]`).first();
-      if (await row.count()) {
-        await row.click();
-        await prPage.waitForTimeout(300);
-      }
-    }
-    const retryCheck = prPage.locator('button[data-go="apicheck"], button').filter({ hasText: /Periksa follow saya/i }).first();
-    if (!(await retryCheck.isVisible().catch(() => false))) {
-      const taskText = (await prPage.locator('body').innerText()).slice(-1800);
-      throw new Error(`PR.SOCIAL verification button not found; task state: ${taskText.replace(/\s+/g, ' ').slice(0, 500)}`);
+    const waitMs = humanWait(verificationDelay, Math.random, attempt === 1 ? 0.25 : 0.15, 0.7);
+    console.log(`Waiting ${waitMs} ms before verification attempt ${attempt}/${maxAttempts}`);
+    await prPage.waitForTimeout(waitMs);
+
+    if (!(await prPage.locator('.ov .tk').count().catch(() => 0))) {
+      if (!(await openDetail(prPage, task.id))) return { outcome: 'skipped', reason: 'gone' };
     }
 
-    console.log(`Submitting follow verification (${attempt}/${maxAttempts})`);
-    await retryCheck.click();
-    await prPage.waitForTimeout(1800);
+    const seen = classifyCheckResult(await visibleText(prPage));
+    if (seen === 'approved') return { outcome: 'verified' };
+    if (seen === 'review') return { outcome: 'review' };
+    if (seen === 'closed') return { outcome: 'skipped', reason: 'closed' };
+    if (seen === 'rejected' || seen === 'no-attempts') return { outcome: 'failed', reason: seen };
 
-    // Refresh task state. Successful verification closes active task; failed submit keeps it active.
-    await prPage.goto(`${BASE}/tasks?net=instagram`, { waitUntil: 'domcontentloaded' });
-    await prPage.waitForTimeout(700);
-    const currentBody = await prPage.locator('body').innerText();
-    const activeTask = new RegExp(`Sedang dikerjakan[\\s\\S]{0,500}${username.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}`, 'i').test(currentBody) ||
-      new RegExp(`${username.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}[\\s\\S]{0,500}Periksa follow saya`, 'i').test(currentBody);
-    if (!activeTask) return 'followed-and-verified';
+    const check = prPage.locator('.ov button[data-go="apicheck"]').first();
+    if (await check.isVisible().catch(() => false)) {
+      console.log(`Submitting follow verification (${attempt}/${maxAttempts})`);
+      await check.click();
+      await pause(prPage, 1500, 3200);
+    } else {
+      // No check button: a countdown ("Check again in 0:12"), a busy check, or the task already ended.
+      const waiting = classifyCheckResult(await visibleText(prPage));
+      if (waiting === 'approved') return { outcome: 'verified' };
+      if (waiting === 'review') return { outcome: 'review' };
+      if (waiting === 'closed') return { outcome: 'skipped', reason: 'closed' };
+      console.log(`No check button yet (${waiting || 'unclear state'}); waiting out the pause.`);
+      await prPage.waitForTimeout(randInt(5000, 11000));
+      continue;
+    }
 
-    if (attempt < maxAttempts) {
-      console.log(`Verification still pending; waiting ${verificationDelay} ms before retrying.`);
-      await prPage.waitForTimeout(verificationDelay);
+    const answer = classifyCheckResult(await visibleText(prPage));
+    console.log(`Verification answer: ${answer || 'unclear'}`);
+    if (answer === 'approved') return { outcome: 'verified' };
+    if (answer === 'review') return { outcome: 'review' };
+    if (answer === 'closed') return { outcome: 'skipped', reason: 'closed' };
+    if (answer === 'rejected' || answer === 'no-attempts') return { outcome: 'failed', reason: answer };
+    if (answer === 'not-found') {
+      notFound += 1;
+      if (notFound >= 4) return { outcome: 'failed', reason: 'not-found' };
     }
   }
-  throw new Error(`PR.SOCIAL verification did not advance after ${maxAttempts} attempts`);
+  const last = classifyCheckResult(await visibleText(prPage));
+  if (last === 'approved') return { outcome: 'verified' };
+  if (['review', 'checking', 'pending', 'too-fast', 'busy'].includes(last)) return { outcome: 'review', reason: 'decision-pending' };
+  return { outcome: 'failed', reason: 'verification-timeout' };
+}
+
+// An earlier run may have left a task running; finish it before taking a new one.
+async function resumeActiveTask(prPage, context, verificationDelay) {
+  await prPage.goto(`${BASE}/my-tasks`, { waitUntil: 'domcontentloaded' });
+  if (/login/i.test(prPage.url())) throw new Error('PR.SOCIAL session cookie expired or invalid');
+  await pause(prPage, 900, 2000);
+  const rows = await prPage.locator('button.trow').evaluateAll(els => els.map(e => ({
+    id: e.dataset.row || '',
+    text: (e.innerText || '').replace(/\s+/g, ' ').trim()
+  }))).catch(() => []);
+  const active = rows.find(r => /in progress|sedang dikerjakan/i.test(r.text) && isFollowLabel(r.text));
+  if (!active) return { outcome: 'none' };
+  const username = (active.text.match(/@[\w.]+/) || [''])[0].replace(/^@/, '');
+  if (!username) return { outcome: 'none' };
+  console.log(`Finishing the task already in progress: ${active.id} @${username}`);
+  if (!(await openDetail(prPage, active.id))) return { outcome: 'none' };
+  const detail = classifyDetail(await panelText(prPage));
+  if (!detail.follow) { await closeDetail(prPage); return { outcome: 'none' }; }
+  await doInstagramFollow(context, username, `https://www.instagram.com/${username}/`);
+  await prPage.bringToFront();
+  const outcome = await verifyTask(prPage, { id: active.id }, verificationDelay);
+  return Object.assign({ id: active.id }, outcome);
+}
+
+async function completeFollow(prPage, context, task, verificationDelay) {
+  const target = targetFromTask(task);
+  if (!target) return { outcome: 'skipped', reason: 'no-target' };
+  const username = String(target).replace(/^@/, '').replace(/\/$/, '');
+  const url = /^https?:\/\//i.test(target) ? target : `https://www.instagram.com/${username}/`;
+
+  // PR.SOCIAL requires starting the task before its target link becomes active.
+  const started = await startTask(prPage, task);
+  if (started.outcome !== 'started') return started;
+
+  await doInstagramFollow(context, username, url);
+
+  await prPage.bringToFront();
+  return verifyTask(prPage, task, verificationDelay);
 }
 async function worker() {
   const delay = Math.max(2000, Number(getArg('--delay-ms', DELAY)) || DELAY);
@@ -230,28 +344,93 @@ async function worker() {
     if (!fs.existsSync(STORAGE)) throw new Error(`No session. Run login first: node src/cli.js login --cookie-file <file>`);
     context = await chromium.launchPersistentContext('', { headless: false, storageState: STORAGE });
   }
-  const existing = context.pages().find(p => /pr\\.social/i.test(p.url()));
+  const existing = context.pages().find(p => /pr\.social/i.test(p.url()));
   const page = existing || await context.newPage();
   if (cdp) console.log(`Attached to Chrome via CDP: ${cdp}`);
   const state = readState(STATE);
-  console.log(`Worker started. Delay: ${delay} ms. Stop with Ctrl+C.`);
+  pruneDead(state, Date.now());
+  const maxTasks = Math.max(0, Number(getArg('--max-tasks', 0)) || 0);
+  let completed = 0;
+  console.log(`Worker started. Delay: ${delay} ms, verification delay: ${verificationDelay} ms (both randomized).${maxTasks ? ` Stopping after ${maxTasks} task(s).` : ''} Stop with Ctrl+C.`);
+
+  // Turns a task outcome into state changes and the next thing the loop should do.
+  const record = (taskId, result) => {
+    if (result.outcome === 'verified' || result.outcome === 'review') {
+      state.lastCompletedAt = Date.now();
+      state.lastTaskId = taskId;
+      writeState(STATE, state);
+      completed += 1;
+      const note = result.reason ? ` (${result.reason})` : '';
+      const what = result.outcome === 'verified' ? 'followed and verified' : 'sent for review';
+      console.log(`Task ${taskId} ${what}${note}. Done ${completed}${maxTasks ? `/${maxTasks}` : ''}.`);
+      return maxTasks && completed >= maxTasks ? 'stop' : 'done';
+    }
+    if (result.outcome === 'skipped') {
+      markDead(state, taskId, result.reason, Date.now());
+      writeState(STATE, state);
+      console.log(`Skipped task ${taskId}: ${result.reason}.`);
+      return 'skipped';
+    }
+    if (result.outcome === 'blocked') {
+      console.log(`Cannot take a task now: ${result.reason}.`);
+      return 'blocked';
+    }
+    markDead(state, taskId, result.reason || 'error', Date.now());
+    writeState(STATE, state);
+    console.error(`Task ${taskId} failed: ${result.reason || 'unknown'}`);
+    return 'failed';
+  };
+
   try {
     while (true) {
       const tasks = await getTasks(page);
-      const task = selectInstagramFollowTask(tasks);
-      if (!task) { console.log('No Instagram follow task. Waiting 10s.'); await sleep(10000); continue; }
-      const wait = computeWait(state.lastCompletedAt, delay);
-      if (wait) { console.log(`Delay ${wait} ms`); await sleep(wait); }
-      try {
-        const result = await completeFollow(page, context, task, verificationDelay);
-        state.lastCompletedAt = Date.now(); state.lastTaskId = task.id; writeState(STATE, state);
-        console.log(`Task ${task.id || '(unknown)'} ${result}`);
-      } catch (err) {
-        console.error(`Task failed: ${err.message}`);
-        if (/session expired|challenge|required/i.test(err.message)) throw err;
-        await sleep(delay);
+      pruneDead(state, Date.now());
+      const summary = summarizeRows(tasks, state);
+      const task = pickTask(tasks, state);
+      if (!task) {
+        const reasons = Object.entries(summary.skipped).map(([k, v]) => `${k}=${v}`).join(', ') || 'list is empty';
+        const wait = humanWait(10000, Math.random, 0.4, 0.4);
+        console.log(`No eligible Instagram follow task (${reasons}). Waiting ${wait} ms.`);
+        await sleep(wait);
+        continue;
       }
-      await sleep(delay);
+
+      // Human pause: the configured minimum stays, plus a random tail and an occasional longer break.
+      const wait = computeWait(state.lastCompletedAt, delay);
+      const tail = randInt(Math.round(delay * 0.1), Math.round(delay * 0.5));
+      const longBreak = chance(0.15) ? randInt(15000, 60000) : 0;
+      const pauseMs = wait + tail + longBreak + randInt(400, 1600);
+      console.log(`Pausing ${pauseMs} ms, then taking task ${task.id}.`);
+      await sleep(pauseMs);
+
+      let result;
+      try {
+        result = await completeFollow(page, context, task, verificationDelay);
+      } catch (err) {
+        if (/session expired|challenge|required/i.test(err.message)) throw err;
+        result = { outcome: 'failed', reason: err.message };
+      }
+
+      const status = record(task.id, result);
+      if (status === 'stop') { console.log('Reached --max-tasks, stopping.'); break; }
+      if (status === 'skipped') { await sleep(randInt(1500, 4500)); continue; }
+      if (status === 'failed') { await sleep(humanWait(delay)); continue; }
+      if (status === 'blocked') {
+        if (result.reason === 'in-progress') {
+          // Something is still running from before: finish it instead of queueing behind it.
+          const resumed = await resumeActiveTask(page, context, verificationDelay)
+            .catch(err => { if (/session expired|challenge/i.test(err.message)) throw err; return { outcome: 'failed', reason: err.message }; });
+          if (resumed.outcome === 'none') {
+            console.log('Nothing left in progress on My tasks; continuing.');
+            await sleep(randInt(2500, 6000));
+            continue;
+          }
+          const resumedStatus = record(resumed.id || task.id, resumed);
+          if (resumedStatus === 'stop') { console.log('Reached --max-tasks, stopping.'); break; }
+          if (resumedStatus === 'done' || resumedStatus === 'skipped') { await sleep(randInt(2500, 6000)); continue; }
+        }
+        await sleep(humanWait(result.reason === 'in-progress' ? 60000 : 120000, Math.random, 0.2, 0.5));
+      }
     }
   } finally {
     if (!cdp) await context.close();
