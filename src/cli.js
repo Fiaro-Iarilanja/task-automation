@@ -7,11 +7,13 @@ const { stdin, stdout } = require('node:process');
 const { chromium } = require('playwright');
 const { parseCookieJson, computeWait, readState, writeState, sleep, targetFromTask,
   randInt, humanWait, chance, summarizeRows, pickTask, markDead, pruneDead, isFollowLabel,
-  noteCompletedTask, classifyStartError, classifyCheckResult, classifyDetail } = require('./core');
+  noteCompletedTask, classifyStartError, classifyCheckResult, classifyDetail,
+  analyzeRecording, suggestDelays } = require('./core');
 
 const HOME = path.join(os.homedir(), '.pr-social-cli');
 const STORAGE = path.join(HOME, 'storage-state.json');
 const STATE = path.join(HOME, 'worker-state.json');
+const RECORDINGS = path.join(HOME, 'recordings');
 const BASE = 'https://pr.social';
 const DELAY = 2000;
 
@@ -21,6 +23,8 @@ function usage() {
   node src/cli.js login --cookie-file <storage-state.json|cookies.json>
   node src/cli.js worker [--delay-ms 2000] [--verification-delay-ms 5000] [--max-tasks 0]
   node src/cli.js worker --cdp http://127.0.0.1:9222 [--delay-ms 2000] [--verification-delay-ms 5000] [--max-tasks 0]
+  node src/cli.js record [--cdp http://127.0.0.1:9222] [--out <file>]
+  node src/cli.js report [file]
 
 Default login opens browser and asks username/password, then saves session only.
 Cookie file mode accepts Playwright storageState JSON, or a JSON array of cookies.
@@ -30,6 +34,9 @@ Delays are humanized: each wait is randomized around the given value, and a
 randomly chosen task is taken instead of always the top one.
 After every 25-50 completed tasks (a fresh random count each cycle) the worker
 takes a longer break of 2-5 minutes.
+record watches you do tasks by hand and timestamps every click, follow and result.
+report reads the newest recording, prints your average pauses and the worker flags
+that match them. Stop the worker while recording, so only your own actions are logged.
 Worker uses visible website UI only. It does not bypass CAPTCHA, challenges, or rate limits.`);
 }
 function ensureHome() { fs.mkdirSync(HOME, { recursive: true }); }
@@ -48,6 +55,21 @@ function loadStorage(file) {
 function getArg(name, fallback) {
   const i = process.argv.indexOf(name);
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+}
+// One connection path for worker and record: attach to the Chrome the user already
+// opened with --remote-debugging-port, or launch the saved session. In CDP mode the
+// browser object is only dropped, never closed: closing it would kill the user's Chrome.
+async function openContext() {
+  const cdp = getArg('--cdp');
+  if (cdp) {
+    const browser = await chromium.connectOverCDP(cdp);
+    const context = browser.contexts()[0];
+    if (!context) throw new Error('CDP connected but no browser context found');
+    return { context, cdp };
+  }
+  if (!fs.existsSync(STORAGE)) throw new Error(`No session. Run login first: node src/cli.js login --cookie-file <file>`);
+  const context = await chromium.launchPersistentContext('', { headless: false, storageState: STORAGE });
+  return { context, cdp: null };
 }
 async function promptCredentials() {
   const rl = readline.createInterface({ input: stdin, output: stdout });
@@ -345,17 +367,7 @@ async function completeFollow(prPage, context, task, verificationDelay) {
 async function worker() {
   const delay = Math.max(2000, Number(getArg('--delay-ms', DELAY)) || DELAY);
   const verificationDelay = Math.max(5000, Number(getArg('--verification-delay-ms', 15000)) || 15000);
-  const cdp = getArg('--cdp');
-  let browser;
-  let context;
-  if (cdp) {
-    browser = await chromium.connectOverCDP(cdp);
-    context = browser.contexts()[0];
-    if (!context) throw new Error('CDP connected but no browser context found');
-  } else {
-    if (!fs.existsSync(STORAGE)) throw new Error(`No session. Run login first: node src/cli.js login --cookie-file <file>`);
-    context = await chromium.launchPersistentContext('', { headless: false, storageState: STORAGE });
-  }
+  const { context, cdp } = await openContext();
   const existing = context.pages().find(p => /pr\.social/i.test(p.url()));
   const page = existing || await context.newPage();
   // Create the shared Instagram tab now, at startup: creating a tab mid-run
@@ -475,11 +487,235 @@ async function worker() {
     if (!cdp) await context.close();
   }
 }
+
+// ---------- record your own pacing -------------------------------------------------------
+// Evaluated in every page of the connected browser (and again after each navigation).
+// It timestamps clicks, the PR.SOCIAL result panel and the toast, and hands every
+// event to Node through the exposed binding immediately, so nothing is lost when a
+// page navigates away. Timestamps are taken inside the page, so the gaps stay exact.
+const RECORDER_SOURCE = `(() => {
+  if (window.__prRecorder) return;
+  window.__prRecorder = true;
+  // Only the two sites the pacing is about: no clicks from any other tab end up
+  // in the recording. The optional .localhost suffix is used by the smoke test.
+  const wantedHost = (host) => /^(?:[a-z0-9-]+\\.)*(?:pr\\.social|instagram\\.com)(?:\\.localhost)?$/i.test(String(host || ''));
+  const emit = (event) => {
+    if (!wantedHost(location.hostname)) return;
+    try { window.__prSocialRecord(event); } catch (err) {}
+  };
+  const clip = (value, max) => String(value == null ? '' : value).replace(/\\s+/g, ' ').trim().slice(0, max || 120);
+  const shown = (el) => {
+    if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  };
+
+  emit({ type: 'page', t: Date.now(), url: location.href, title: document.title });
+
+  document.addEventListener('click', (event) => {
+    const target = event.target;
+    if (!target || !target.closest) return;
+    const hit = target.closest('button, a, [role="button"], input, [onclick]');
+    if (!hit || !shown(hit)) return;
+    // Walk up for the semantic attributes: the row/button that carries data-go or
+    // data-row is often an ancestor of the element that was actually clicked.
+    let dataGo = null;
+    let dataRow = null;
+    let trow = false;
+    let node = hit;
+    while (node && node.getAttribute) {
+      if (dataGo == null) dataGo = node.getAttribute('data-go');
+      if (dataRow == null) dataRow = node.getAttribute('data-row');
+      if (/\\btrow\\b/.test(String(node.className || ''))) trow = true;
+      node = node.parentElement;
+    }
+    emit({
+      type: 'click',
+      t: Date.now(),
+      url: location.href,
+      tag: String(hit.tagName || '').toLowerCase(),
+      text: clip(hit.innerText || hit.value || '', 100),
+      aria: clip(hit.getAttribute('aria-label'), 60) || null,
+      cls: clip(String(hit.className || ''), 120) || null,
+      id: hit.id || null,
+      role: hit.getAttribute('role'),
+      href: hit.href || hit.getAttribute('href'),
+      dataGo: dataGo || null,
+      dataRow: dataRow || null,
+      trow: trow || null
+    });
+  }, true);
+
+  // The result of a check appears in the detail panel (.ov .tk) or in #toast.
+  // Watch both for text changes; the same text twice in a row is not a new result.
+  const lastText = { panel: null, toast: null };
+  const held = {};
+  const watch = (selector, type) => {
+    const el = document.querySelector(selector);
+    if (!el) return;
+    const seen = held[selector];
+    if (seen && seen.el === el && document.contains(el)) return;
+    if (seen && seen.observer) seen.observer.disconnect();
+    const report = () => {
+      if (!document.contains(el) || !shown(el)) return;
+      // Normalize before comparing: the panel re-renders every second and only
+      // its whitespace changes, which must not count as a new result.
+      const text = clip(el.innerText || '', 500);
+      if (!text || text === lastText[type]) return;
+      lastText[type] = text;
+      emit({ type, t: Date.now(), url: location.href, text });
+    };
+    const observer = new MutationObserver(report);
+    observer.observe(el, { subtree: true, childList: true, characterData: true });
+    held[selector] = { el, observer };
+    report();
+  };
+  const poll = () => { watch('.ov .tk', 'panel'); watch('#toast', 'toast'); };
+  poll();
+  setInterval(poll, 400);
+
+  ['pushState', 'replaceState'].forEach((name) => {
+    const original = history[name];
+    if (typeof original !== 'function') return;
+    history[name] = function () {
+      const result = original.apply(this, arguments);
+      emit({ type: 'nav', t: Date.now(), url: location.href });
+      return result;
+    };
+  });
+})();`;
+
+async function record() {
+  const { context, cdp } = await openContext();
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const out = path.resolve(getArg('--out') || path.join(RECORDINGS, `rec-${stamp}.jsonl`));
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  const stream = fs.createWriteStream(out, { flags: 'a', mode: 0o600 });
+  stream.on('error', err => console.error(`Recording write error: ${err.message}`));
+  let accepting = true;
+  let count = 0;
+  await context.exposeBinding('__prSocialRecord', (source, event) => {
+    if (!accepting || !event || typeof event !== 'object') return;
+    stream.write(`${JSON.stringify(event)}\n`);
+    count += 1;
+    if (count === 1) console.log('First event captured, the recorder is working.');
+  });
+  await context.addInitScript(RECORDER_SOURCE);
+  // Pages and frames created or navigated later get the script from addInitScript;
+  // documents already loaded need it pushed in once. The sweep also covers tabs the
+  // user or another client opens while recording, so polling is the safety net.
+  const installed = new WeakSet();
+  const install = async (page) => {
+    for (const frame of page.frames()) {
+      if (installed.has(frame)) continue;
+      const ok = await frame.evaluate(RECORDER_SOURCE).then(() => true).catch(() => false);
+      if (ok) installed.add(frame);
+    }
+  };
+  const sweep = async () => {
+    for (const page of context.pages()) await install(page).catch(() => {});
+  };
+  await sweep();
+  context.on('page', page => { install(page).catch(() => {}); });
+  const sweeper = setInterval(() => { sweep().catch(() => {}); }, 700);
+
+  const urls = context.pages().map(page => { try { return page.url(); } catch { return '?'; } });
+  console.log(`Recording to ${out}`);
+  console.log(`Recorder attached to ${context.pages().length} open page(s): ${urls.join(', ') || 'none'}`);
+  console.log('Now do your tasks by hand: open a task, Start, follow on Instagram, Check my follow, wait for the result.');
+  console.log('Keep the PR.SOCIAL task panel visible until the result appears. About 10 tasks is plenty.');
+  console.log('Press Ctrl+C to stop.');
+
+  await new Promise(resolve => {
+    const stop = () => { process.off('SIGINT', stop); process.off('SIGTERM', stop); resolve(); };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+  });
+  clearInterval(sweeper);
+  await new Promise(resolve => setTimeout(resolve, 400)); // let in-flight events land
+  accepting = false;
+  await new Promise(resolve => stream.end(resolve));
+  console.log(`Saved ${count} events to ${out}`);
+  console.log('Next: node src/cli.js report');
+  if (!cdp) await context.close();
+}
+
+// ---------- report ----------------------------------------------------------------------
+function newestRecording() {
+  let names = [];
+  try { names = fs.readdirSync(RECORDINGS); } catch { return null; }
+  let newest = null;
+  for (const name of names) {
+    if (!name.endsWith('.jsonl')) continue;
+    const file = path.join(RECORDINGS, name);
+    let mtime = 0;
+    try { mtime = fs.statSync(file).mtimeMs; } catch { continue; }
+    if (!newest || mtime > newest.mtime) newest = { file, mtime };
+  }
+  return newest ? newest.file : null;
+}
+function readRecording(file) {
+  return fs.readFileSync(file, 'utf8')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => { try { return JSON.parse(line); } catch { return null; } })
+    .filter(Boolean);
+}
+const METRIC_ROWS = [
+  ['pauseToNextOpen', 'pause: finished -> next task opened'],
+  ['pauseToNextStart', 'pause: finished -> next task started'],
+  ['startToFollow', 'task start -> Instagram follow'],
+  ['followToVerify', 'follow -> first check click'],
+  ['verifyRetryGap', 'gap between repeated checks'],
+  ['verifyToResult', 'last check -> result'],
+  ['taskDuration', 'whole task: start -> result']
+];
+async function report() {
+  const arg = process.argv[3] && !process.argv[3].startsWith('--') ? process.argv[3] : null;
+  const file = arg ? path.resolve(arg) : newestRecording();
+  if (!file || !fs.existsSync(file)) throw new Error('No recording found. Run: node src/cli.js record');
+  const events = readRecording(file);
+  if (!events.length) throw new Error(`Recording is empty: ${file}`);
+  const analysis = analyzeRecording(events);
+  const times = events.map(e => Number(e.t)).filter(Number.isFinite);
+  const span = times.length ? Math.round((Math.max(...times) - Math.min(...times)) / 60000) : 0;
+  console.log(`Recording: ${file}`);
+  console.log(`${analysis.events} events over ${span} min, ${analysis.completed} completed task(s), ${analysis.abandoned} start(s) that got no result (task taken or closed).`);
+  console.log('');
+  console.log('Your timing in ms:');
+  const rows = METRIC_ROWS
+    .map(([key, label]) => ({ label, s: analysis.metrics[key] }))
+    .filter(row => row.s.count);
+  if (!rows.length) {
+    console.log('  No completed task in this recording. Record again and keep the PR.SOCIAL panel visible until the result appears.');
+    return;
+  }
+  const width = Math.max(...rows.map(row => row.label.length));
+  console.log(`  ${'metric'.padEnd(width)}  count       min   median      mean       p90       max`);
+  for (const { label, s } of rows) {
+    console.log(`  ${label.padEnd(width)}${String(s.count).padStart(7)}${String(s.min).padStart(10)}${String(s.median).padStart(9)}${String(s.mean).padStart(10)}${String(s.p90).padStart(9)}${String(s.max).padStart(9)}`);
+  }
+  const advice = suggestDelays(analysis);
+  console.log('');
+  if (advice.delayMs === null && advice.verificationDelayMs === null) {
+    for (const note of advice.notes) console.log(note);
+    return;
+  }
+  const flags = [];
+  if (advice.delayMs !== null) flags.push(`--delay-ms ${advice.delayMs}`);
+  if (advice.verificationDelayMs !== null) flags.push(`--verification-delay-ms ${advice.verificationDelayMs}`);
+  console.log('Suggested worker flags:');
+  console.log(`  node src/cli.js worker --cdp http://127.0.0.1:9222 ${flags.join(' ')}`);
+  for (const note of advice.notes) console.log(`  - ${note}`);
+}
 (async () => {
   try {
     const command = process.argv[2];
     if (command === 'login') await login();
     else if (command === 'worker') await worker();
+    else if (command === 'record') await record();
+    else if (command === 'report') await report();
     else usage();
   } catch (err) { console.error(`Error: ${err.message}`); process.exitCode = 1; }
 })();

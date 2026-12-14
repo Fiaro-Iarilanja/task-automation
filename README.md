@@ -49,12 +49,41 @@ Parameters
 
 - --delay-ms: minimum delay between completed tasks. Minimum 2000. Recommended 60000 or higher.
   Each pause is this value plus a random tail (10-50%) and a 15% chance of an extra 15-60 s break.
+  To swap the recommendation for your own measured pace, see "Measure your own pacing" below.
 - --verification-delay-ms: delay before each PR.SOCIAL verification attempt. Minimum 5000.
   Recommended 15000 or higher. Randomized by about -25% to +70%.
 - --max-tasks: stop after that many completed tasks. 0 (default) runs until stopped. Useful for a
   controlled test run: node src/cli.js worker --cdp http://127.0.0.1:9222 --max-tasks 1
 - Long break: after every 25-50 completed tasks (a fresh random count is drawn after each break)
   the worker rests for a random 2-5 minutes. The counter is persisted in worker-state.json.
+
+Measure your own pacing
+
+The built-in delays are only a guess until they are matched to you. Stop the worker, then
+record yourself doing tasks by hand:
+
+  node src/cli.js record --cdp http://127.0.0.1:9222
+
+Do about 10 tasks manually: open a task, Start, follow on Instagram, Check my follow, wait
+for the result. Keep the PR.SOCIAL task panel visible until the result appears, because that
+result text is what marks the task finished. Press Ctrl+C to stop; the events are appended
+to ~/.pr-social-cli/recordings/rec-*.jsonl (use --out <file> to choose the file).
+
+Then analyze the recording:
+
+  node src/cli.js report
+
+report prints your average pauses (finished -> next task opened/started, start -> follow,
+follow -> first check, gaps between repeated checks, last check -> result, whole task) and
+the exact worker flags that reproduce them:
+
+  node src/cli.js worker --cdp http://127.0.0.1:9222 --delay-ms <yours> --verification-delay-ms <yours>
+
+- Stop the worker while recording, otherwise its clicks are counted as yours.
+- Only clicks on pr.social and instagram.com are recorded; every other tab is ignored.
+- report reads the newest recording, or pass a file: node src/cli.js report <file>.
+- Suggested values sit below the worker's floors (2000 ms / 5000 ms) when you are faster
+  than that; the report says so and uses the floor.
 
 Test
 

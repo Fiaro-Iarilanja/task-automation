@@ -162,6 +162,188 @@ function noteCompletedTask(state, rng = Math.random) {
   return { due: true, tasks, every, ms };
 }
 
+// ---------- recording analysis ----------------------------------------------------------
+// `node src/cli.js record` writes one JSON object per line:
+//   { type: 'click', t, url, tag, text, aria, cls, id, role, href, dataGo, dataRow, trow }
+//   { type: 'panel' | 'toast', t, url, text }   // PR.SOCIAL result text as it appears
+//   { type: 'page' | 'nav', t, url }
+// t is Date.now() taken inside the page, so the gaps stay exact even when the
+// event reaches Node a little late.
+function classifyRecordEvent(ev) {
+  if (!ev || ev.type !== 'click') return null;
+  const url = String(ev.url || '');
+  const cls = String(ev.cls || '');
+  const dataGo = String(ev.dataGo || '');
+  const label = `${String(ev.text || '').trim()} ${String(ev.aria || '').trim()}`.trim();
+  if (/pr\.social/i.test(url)) {
+    if (dataGo === 'start') return 'task-start';
+    if (dataGo === 'apicheck') return 'verify-submit';
+    if (dataGo === 'cancel') return 'task-cancel';
+    // "Next task" advances the detail pane to the next task: that is how a task
+    // is opened once the first one has been picked from the list.
+    if (dataGo === 'next') return 'task-open';
+    if (ev.dataRow || ev.trow || /\btrow\b/.test(cls)) return 'task-open';
+    if (/\bxbtn\b/.test(cls)) return 'detail-close';
+    return null;
+  }
+  if (/instagram\.com/i.test(url)) {
+    const tag = String(ev.tag || '').toLowerCase();
+    const control = tag === 'button' || tag === 'a' || String(ev.role || '') === 'button';
+    if (control && /^(follow|ikuti|following|requested|mengikuti|diminta|diikuti)$/i.test(label)) return 'ig-follow';
+    return null;
+  }
+  return null;
+}
+// Splits a recording into task cycles: a cycle starts at the Start click and ends when
+// PR.SOCIAL answers approved/review. Clicks outside a cycle (browsing the list) are kept
+// as flat timestamp lists because the pauses are measured against them.
+function buildTaskTimeline(events) {
+  const list = (Array.isArray(events) ? events : [])
+    .filter(ev => ev && Number.isFinite(Number(ev.t)))
+    .slice()
+    .sort((a, b) => Number(a.t) - Number(b.t));
+  const opens = [];
+  const starts = [];
+  const follows = [];
+  const verifies = [];
+  const completions = [];
+  const cycles = [];
+  let cycle = null;
+  let lastOpen = null;
+  for (const ev of list) {
+    const t = Number(ev.t);
+    if (ev.type === 'panel' || ev.type === 'toast') {
+      const code = classifyCheckResult(ev.text);
+      if (code !== 'approved' && code !== 'review') {
+        if (cycle) cycle.notes.push({ t, code: code || 'unclear' });
+        continue;
+      }
+      // A result with no recorded Start click belongs to a task started before the
+      // recording began: it cannot be timed, so it is dropped instead of guessed.
+      if (!cycle) continue;
+      cycle.completedAt = t;
+      cycle.result = code;
+      completions.push(t);
+      cycles.push(cycle);
+      cycle = null;
+      continue;
+    }
+    const action = classifyRecordEvent(ev);
+    if (!action) continue;
+    if (action === 'task-open') { opens.push(t); lastOpen = t; continue; }
+    if (action === 'task-start') {
+      if (cycle) cycles.push(cycle); // another Start before the result: abandoned
+      cycle = { openedAt: lastOpen, startedAt: t, followAt: null, verifyAts: [], completedAt: null, result: null, notes: [] };
+      starts.push(t);
+      continue;
+    }
+    if (!cycle) continue;
+    if (action === 'ig-follow' && cycle.followAt === null) { cycle.followAt = t; follows.push(t); continue; }
+    if (action === 'verify-submit') { cycle.verifyAts.push(t); verifies.push(t); continue; }
+    if (action === 'task-cancel') { cycle.cancelledAt = t; cycles.push(cycle); cycle = null; }
+  }
+  if (cycle) cycles.push(cycle);
+  return { cycles, opens, starts, follows, verifies, completions };
+}
+function statSummary(values) {
+  const sorted = (Array.isArray(values) ? values : [])
+    .filter(v => typeof v === 'number' && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  if (!sorted.length) return { count: 0, min: 0, median: 0, mean: 0, p90: 0, max: 0 };
+  const quantile = (p) => {
+    const pos = (sorted.length - 1) * p;
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    return Math.round(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo));
+  };
+  const sum = sorted.reduce((a, b) => a + b, 0);
+  return {
+    count: sorted.length,
+    min: sorted[0],
+    median: quantile(0.5),
+    mean: Math.round(sum / sorted.length),
+    p90: quantile(0.9),
+    max: sorted[sorted.length - 1]
+  };
+}
+// All gaps the pacing of a manual session is made of, in ms.
+function analyzeRecording(events) {
+  const list = Array.isArray(events) ? events : [];
+  const { cycles, opens, starts, completions } = buildTaskTimeline(list);
+  const done = cycles.filter(c => c.completedAt);
+  const firstAfter = (timestamps, after) => timestamps.find(t => t > after);
+  const pauseToNextOpen = [];
+  const pauseToNextStart = [];
+  for (const c of completions) {
+    const open = firstAfter(opens, c);
+    if (open !== undefined) pauseToNextOpen.push(open - c);
+    const start = firstAfter(starts, c);
+    if (start !== undefined) pauseToNextStart.push(start - c);
+  }
+  const startToFollow = [];
+  const followToVerify = [];
+  const verifyRetryGap = [];
+  const verifyToResult = [];
+  const taskDuration = [];
+  for (const c of done) {
+    if (c.followAt !== null && c.followAt !== undefined) startToFollow.push(c.followAt - c.startedAt);
+    if (c.followAt !== null && c.followAt !== undefined && c.verifyAts.length) followToVerify.push(c.verifyAts[0] - c.followAt);
+    for (let i = 1; i < c.verifyAts.length; i++) verifyRetryGap.push(c.verifyAts[i] - c.verifyAts[i - 1]);
+    if (c.verifyAts.length) verifyToResult.push(c.completedAt - c.verifyAts[c.verifyAts.length - 1]);
+    taskDuration.push(c.completedAt - c.startedAt);
+  }
+  return {
+    events: list.length,
+    completed: done.length,
+    abandoned: cycles.length - done.length,
+    metrics: {
+      pauseToNextOpen: statSummary(pauseToNextOpen),
+      pauseToNextStart: statSummary(pauseToNextStart),
+      startToFollow: statSummary(startToFollow),
+      followToVerify: statSummary(followToVerify),
+      verifyRetryGap: statSummary(verifyRetryGap),
+      verifyToResult: statSummary(verifyToResult),
+      taskDuration: statSummary(taskDuration)
+    }
+  };
+}
+// The worker adds a random tail on top of --delay-ms (10-50%, median +30%) plus about
+// 1 s of jitter, and randomizes the verification wait by -25%..+70% (median +22.5%).
+// These bases make the TYPICAL wait land on the measured median, not the floor.
+function suggestDelays(analysis) {
+  const notes = [];
+  const metrics = (analysis && analysis.metrics) || {};
+  // "finished -> next opened" is the idle the worker's --delay-ms sleep replaces.
+  // When a recording never saw the list (only the Next task button), the start
+  // based pause is the closest stand-in.
+  const pause = metrics.pauseToNextOpen && metrics.pauseToNextOpen.count
+    ? metrics.pauseToNextOpen
+    : (metrics.pauseToNextStart || {});
+  const verify = metrics.followToVerify;
+  const pauseMedian = pause && pause.count ? pause.median : 0;
+  const verifyMedian = verify && verify.count ? verify.median : 0;
+  if (!pauseMedian && !verifyMedian) {
+    return { delayMs: null, verificationDelayMs: null, notes: ['No completed task cycle was recorded yet; do a few tasks and record again.'] };
+  }
+  let delayMs = pauseMedian ? Math.max(0, Math.round((pauseMedian - 1000) / 1.3)) : null;
+  let verificationDelayMs = verifyMedian ? Math.round(verifyMedian / 1.225) : null;
+  if (delayMs !== null && delayMs < 2000) {
+    notes.push(`You paused ${pauseMedian} ms between tasks; the worker minimum is 2000 ms, so it will be slightly slower than you.`);
+    delayMs = 2000;
+  }
+  if (verificationDelayMs !== null && verificationDelayMs < 5000) {
+    notes.push(`You waited ${verifyMedian} ms before checking; the worker minimum is 5000 ms, so it will be slightly slower than you.`);
+    verificationDelayMs = 5000;
+  }
+  if (delayMs !== null && pauseMedian) {
+    notes.push(`--delay-ms ${delayMs}: the worker adds its random 10-50% tail, so a typical pause lands near your ${pauseMedian} ms.`);
+  }
+  if (verificationDelayMs !== null && verifyMedian) {
+    notes.push(`--verification-delay-ms ${verificationDelayMs}: randomized -25% to +70%, so the first check lands near your ${verifyMedian} ms.`);
+  }
+  return { delayMs, verificationDelayMs, notes };
+}
+
 // ---------- site messages (English + Indonesian) ----------------------------------------
 const START_ERRORS = [
   ['taken', /all places are taken|someone took the last place|task is fully claimed|semua slot sudah terisi|slot terakhir baru saja diambil|все места заняты/i],
@@ -213,5 +395,6 @@ module.exports = {
   randInt, humanWait, chance,
   parsePlacesLeft, isFollowLabel, classifyTaskRow, summarizeRows, pickTask, noteCompletedTask,
   markDead, pruneDead, isDead,
-  classifyStartError, classifyCheckResult, classifyDetail
+  classifyStartError, classifyCheckResult, classifyDetail,
+  classifyRecordEvent, buildTaskTimeline, statSummary, analyzeRecording, suggestDelays
 };

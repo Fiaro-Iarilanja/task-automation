@@ -210,3 +210,125 @@ test('long break comes due after a random 25-50 completed tasks and lasts 2-5 mi
   const fixed = noteCompletedTask(bad, rng);
   assert.ok(fixed.every >= 25 && fixed.every <= 50, `corrupt plan not replaced: ${fixed.every}`);
 });
+
+test('classifyRecordEvent maps recorded clicks to task actions', () => {
+  const { classifyRecordEvent } = core;
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', dataGo: 'start' }), 'task-start');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', dataGo: 'apicheck' }), 'verify-submit');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', dataGo: 'cancel' }), 'task-cancel');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', dataGo: 'next', text: 'Next task' }), 'task-open');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', cls: 'trow wide' }), 'task-open');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', dataRow: '42' }), 'task-open');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', cls: 'ov xbtn' }), 'detail-close');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://www.instagram.com/x/', tag: 'button', text: 'Follow' }), 'ig-follow');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://www.instagram.com/x/', tag: 'button', text: 'Ikuti' }), 'ig-follow');
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://www.instagram.com/x/', tag: 'button', aria: 'Following' }), 'ig-follow');
+  // clicks that are not part of a task stay out
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://pr.social/tasks', text: 'Tasks' }), null);
+  assert.equal(classifyRecordEvent({ type: 'click', url: 'https://www.instagram.com/', tag: 'button', text: 'Search' }), null);
+  assert.equal(classifyRecordEvent({ type: 'panel', url: 'https://pr.social/', text: 'Paid' }), null);
+  assert.equal(classifyRecordEvent(null), null);
+});
+
+test('analyzeRecording measures the pauses of a manual session', () => {
+  const T = 1000000;
+  const at = (t, e) => ({ t: T + t, ...e });
+  const events = [
+    at(0, { type: 'page', url: 'https://pr.social/tasks' }),
+    // a stray result before any task was started must not count as a completion
+    at(2000, { type: 'panel', url: 'https://pr.social/tasks', text: 'Paid' }),
+    // task 1: open at +5 s, start at +7 s, follow at +12 s, two checks, approved at +48 s
+    at(5000, { type: 'click', url: 'https://pr.social/tasks', cls: 'trow', dataRow: 'a' }),
+    at(7000, { type: 'click', url: 'https://pr.social/tasks', dataGo: 'start' }),
+    at(12000, { type: 'click', url: 'https://www.instagram.com/a/', tag: 'button', text: 'Follow' }),
+    at(30000, { type: 'click', url: 'https://pr.social/tasks', dataGo: 'apicheck' }),
+    at(33000, { type: 'panel', url: 'https://pr.social/tasks', text: 'A little too fast' }),
+    at(45000, { type: 'click', url: 'https://pr.social/tasks', dataGo: 'apicheck' }),
+    at(48000, { type: 'panel', url: 'https://pr.social/tasks', text: 'Confirmed. The reward is on your balance.' }),
+    // 40 s of rest, then task 2: open at +88 s, start at +91 s, followed by +95 s, sent for review
+    at(88000, { type: 'click', url: 'https://pr.social/tasks', cls: 'trow', dataRow: 'b' }),
+    at(91000, { type: 'click', url: 'https://pr.social/tasks', dataGo: 'start' }),
+    at(95000, { type: 'click', url: 'https://www.instagram.com/b/', tag: 'button', text: 'Ikuti' }),
+    at(100000, { type: 'click', url: 'https://pr.social/tasks', dataGo: 'apicheck' }),
+    at(103000, { type: 'toast', url: 'https://pr.social/tasks', text: 'Sent for review' })
+  ];
+  const analysis = core.analyzeRecording(events);
+  assert.equal(analysis.events, events.length);
+  assert.equal(analysis.completed, 2);
+  assert.equal(analysis.abandoned, 0);
+  const m = analysis.metrics;
+  // rest after task 1: finished at +48 s, next open at +88 s, next start at +91 s
+  assert.equal(m.pauseToNextOpen.count, 1);
+  assert.equal(m.pauseToNextOpen.median, 40000);
+  assert.equal(m.pauseToNextStart.median, 43000);
+  // start -> follow: 5 s and 4 s
+  assert.equal(m.startToFollow.count, 2);
+  assert.equal(m.startToFollow.min, 4000);
+  assert.equal(m.startToFollow.max, 5000);
+  assert.equal(m.startToFollow.mean, 4500);
+  // follow -> first check: 18 s and 5 s
+  assert.equal(m.followToVerify.count, 2);
+  assert.equal(m.followToVerify.min, 5000);
+  assert.equal(m.followToVerify.max, 18000);
+  // one retry in task 1: 15 s between the two checks
+  assert.equal(m.verifyRetryGap.count, 1);
+  assert.equal(m.verifyRetryGap.median, 15000);
+  // last check -> result: 3 s in both tasks
+  assert.equal(m.verifyToResult.count, 2);
+  assert.equal(m.verifyToResult.median, 3000);
+  // whole task: 41 s and 12 s
+  assert.equal(m.taskDuration.count, 2);
+  assert.equal(m.taskDuration.min, 12000);
+  assert.equal(m.taskDuration.max, 41000);
+});
+
+test('statSummary reports count, min, median, mean, p90 and max', () => {
+  const { statSummary } = core;
+  assert.deepEqual(statSummary([]), { count: 0, min: 0, median: 0, mean: 0, p90: 0, max: 0 });
+  const five = statSummary([10, 20, 30, 40, 50]);
+  assert.equal(five.count, 5);
+  assert.equal(five.min, 10);
+  assert.equal(five.median, 30);
+  assert.equal(five.mean, 30);
+  assert.equal(five.p90, 46);
+  assert.equal(five.max, 50);
+  const two = statSummary([4000, 5000]);
+  assert.equal(two.median, 4500);
+  assert.equal(two.mean, 4500);
+  // junk values are dropped, not counted
+  assert.equal(statSummary([10, NaN, 20]).count, 2);
+});
+
+test('suggestDelays turns measured medians into worker flags', () => {
+  const { suggestDelays } = core;
+  const measured = { metrics: {
+    pauseToNextOpen: { count: 5, median: 40000 },
+    followToVerify: { count: 5, median: 18000 }
+  } };
+  const flags = suggestDelays(measured);
+  assert.equal(flags.delayMs, 30000, 'base absorbs the +10-50% tail (median +30%) and ~1 s jitter');
+  assert.equal(flags.verificationDelayMs, 14694, 'base absorbs the -25%..+70% spread (median +22.5%)');
+  // faster than the worker allows: floors win and the report says so
+  const tooFast = { metrics: {
+    pauseToNextOpen: { count: 3, median: 1500 },
+    followToVerify: { count: 3, median: 3000 }
+  } };
+  const floored = suggestDelays(tooFast);
+  assert.equal(floored.delayMs, 2000);
+  assert.equal(floored.verificationDelayMs, 5000);
+  assert.ok(floored.notes.some(note => /slower than you/.test(note)), `missing floor note: ${floored.notes.join(' | ')}`);
+  // nothing usable recorded yet
+  const empty = suggestDelays({ metrics: {} });
+  assert.equal(empty.delayMs, null);
+  assert.equal(empty.verificationDelayMs, null);
+  assert.ok(empty.notes.length > 0);
+  // no "finished -> next opened" samples (session only used Next task):
+  // the start-based pause is used instead
+  const noOpens = suggestDelays({ metrics: {
+    pauseToNextOpen: { count: 0, median: 0 },
+    pauseToNextStart: { count: 4, median: 6500 },
+    followToVerify: { count: 4, median: 3200 }
+  } });
+  assert.equal(noOpens.delayMs, 4231, 'falls back to finished -> next started');
+  assert.equal(noOpens.verificationDelayMs, 5000, '3200 ms / 1.225 is under the floor');
+});
