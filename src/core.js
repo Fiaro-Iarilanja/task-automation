@@ -383,6 +383,19 @@ function classifyBy(table, text) {
 }
 function classifyStartError(text) { return classifyBy(START_ERRORS, text); }
 function classifyCheckResult(text) { return classifyBy(CHECK_RESULTS, text); }
+// Verdict after Start was clicked. "started" needs a positive sign (the panel now
+// shows the running task with its check/cancel buttons); a refusal message wins
+// over silence, and silence alone (no error, no running panel) is only "pending" -
+// under latency the panel can stay unchanged for seconds while the task is already
+// gone, so silence must never be read as success.
+function classifyStartState(text, running) {
+  const err = classifyStartError(text);
+  if (err) return err;
+  if (running) return 'started';
+  // Heading of a task we hold: "In progress ... Check my follow".
+  if (/\bin progress\b|sedang dikerjakan/i.test(String(text || ''))) return 'started';
+  return 'pending';
+}
 // Detail pane of an open task: heading tells the kind, "PLACES LEFT" tells availability.
 function classifyDetail(text) {
   const raw = String(text || '').trim();
@@ -395,6 +408,6 @@ module.exports = {
   randInt, humanWait, chance,
   parsePlacesLeft, isFollowLabel, classifyTaskRow, summarizeRows, pickTask, noteCompletedTask,
   markDead, pruneDead, isDead,
-  classifyStartError, classifyCheckResult, classifyDetail,
+  classifyStartError, classifyCheckResult, classifyDetail, classifyStartState,
   classifyRecordEvent, buildTaskTimeline, statSummary, analyzeRecording, suggestDelays
 };

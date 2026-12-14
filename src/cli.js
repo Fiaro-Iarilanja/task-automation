@@ -8,7 +8,7 @@ const { chromium } = require('playwright');
 const { parseCookieJson, computeWait, readState, writeState, sleep, targetFromTask,
   randInt, humanWait, chance, summarizeRows, pickTask, markDead, pruneDead, isFollowLabel,
   noteCompletedTask, classifyStartError, classifyCheckResult, classifyDetail,
-  analyzeRecording, suggestDelays } = require('./core');
+  classifyStartState, analyzeRecording, suggestDelays } = require('./core');
 
 const HOME = path.join(os.homedir(), '.pr-social-cli');
 const STORAGE = path.join(HOME, 'storage-state.json');
@@ -193,6 +193,19 @@ function startOutcome(code) {
   if (['in-progress', 'daily', 'hourly', 'restricted', 'network-paused', 'level', 'no-account', 'not-main', 'pick-account'].includes(code)) return { outcome: 'blocked', reason: code };
   return { outcome: 'failed', reason: code || 'start-failed' };
 }
+// Waits for the site's verdict on a start attempt: the running panel ("started"),
+// a refusal message, or nothing yet. The first read happens right after the click
+// pause, later reads are spaced out so a slow answer still gets caught. Returns
+// null when the panel never showed a verdict - the caller must not proceed on that.
+async function awaitStartAnswer(prPage) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    if (attempt > 1) await prPage.waitForTimeout(randInt(1500, 3000));
+    const running = await prPage.locator('.ov button[data-go="apicheck"], .ov button[data-go="cancel"]').count().catch(() => 0);
+    const verdict = classifyStartState(await visibleText(prPage), running > 0);
+    if (verdict !== 'pending') return verdict;
+  }
+  return null;
+}
 // Opens the task detail and starts it, answering the site's own errors instead of failing blind.
 async function startTask(prPage, task) {
   if (!(await openDetail(prPage, task.id))) return { outcome: 'skipped', reason: 'gone' };
@@ -206,25 +219,28 @@ async function startTask(prPage, task) {
     if (!(await start.isVisible().catch(() => false))) break;
     await start.click();
     await pause(prPage, 900, 2000);
-    answer = classifyStartError(await visibleText(prPage));
-    if (!answer) return { outcome: 'started', detail };
+    // Wait for the site's own verdict before going anywhere: the task is ours,
+    // it refused, or - after enough waiting - nothing at all, which is not success.
+    answer = await awaitStartAnswer(prPage);
+    if (answer === 'started') return { outcome: 'started', detail };
     if (answer === 'cooldown') {
       const wait = randInt(4000, 9000);
       console.log(`Site asked for a short pause before starting; waiting ${wait} ms`);
       await prPage.waitForTimeout(wait);
       continue;
     }
-    await closeDetail(prPage);
-    return startOutcome(answer);
+    if (answer) { await closeDetail(prPage); return startOutcome(answer); }
+    break; // no verdict yet: read the panel one last time below
   }
-  answer = classifyStartError(await visibleText(prPage));
-  if (answer) { await closeDetail(prPage); return startOutcome(answer); }
-  // No start button and no error: either the task was already started, or the panel is
-  // waiting for something else (for example the account picker). Only continue when the
-  // panel shows a running task.
   const running = await prPage.locator('.ov button[data-go="apicheck"], .ov button[data-go="cancel"]').count().catch(() => 0);
-  if (!running) { await closeDetail(prPage); return { outcome: 'failed', reason: 'start-unknown' }; }
-  return { outcome: 'started', detail };
+  const verdict = classifyStartState(await visibleText(prPage), running > 0);
+  if (verdict === 'started') return { outcome: 'started', detail };
+  await closeDetail(prPage);
+  // The site never confirmed the take (slow answer, lost click, or a state we do
+  // not recognise): treat the task as not taken and blacklist it for a while
+  // instead of opening Instagram for a task that may belong to someone else.
+  if (verdict === 'pending') return { outcome: 'failed', reason: 'start-unknown' };
+  return startOutcome(verdict);
 }
 
 async function doInstagramFollow(context, username, url) {
@@ -289,7 +305,20 @@ async function verifyTask(prPage, task, verificationDelay) {
       if (!(await openDetail(prPage, task.id))) return { outcome: 'skipped', reason: 'gone' };
     }
 
-    const seen = classifyCheckResult(await visibleText(prPage));
+    // Nothing to verify when the panel is not on our running task: a visible Start
+    // button or a start refusal (taken, closed, claimed) means the site never gave
+    // us this task - stop instead of waiting nine rounds for a check button that
+    // will never appear.
+    if (await prPage.locator('.ov button[data-go="start"]').first().isVisible().catch(() => false)) {
+      return { outcome: 'skipped', reason: 'not-started' };
+    }
+    const text = await visibleText(prPage);
+    const refusal = classifyStartError(text);
+    if (['taken', 'closed', 'claimed', 'own-order'].includes(refusal)) {
+      return startOutcome(refusal);
+    }
+
+    const seen = classifyCheckResult(text);
     if (seen === 'approved') return { outcome: 'verified' };
     if (seen === 'review') return { outcome: 'review' };
     if (seen === 'closed') return { outcome: 'skipped', reason: 'closed' };
@@ -709,13 +738,20 @@ async function report() {
   console.log(`  node src/cli.js worker --cdp http://127.0.0.1:9222 ${flags.join(' ')}`);
   for (const note of advice.notes) console.log(`  - ${note}`);
 }
-(async () => {
-  try {
-    const command = process.argv[2];
-    if (command === 'login') await login();
-    else if (command === 'worker') await worker();
-    else if (command === 'record') await record();
-    else if (command === 'report') await report();
-    else usage();
-  } catch (err) { console.error(`Error: ${err.message}`); process.exitCode = 1; }
-})();
+if (require.main === module) {
+  (async () => {
+    try {
+      const command = process.argv[2];
+      if (command === 'login') await login();
+      else if (command === 'worker') await worker();
+      else if (command === 'record') await record();
+      else if (command === 'report') await report();
+      else usage();
+    } catch (err) { console.error(`Error: ${err.message}`); process.exitCode = 1; }
+  })();
+}
+
+// Exported for the tests: deciding whether the site really gave us a task
+// (start) and whether there is anything to verify (verify) is the worker's
+// most failure-prone path.
+module.exports = { startTask, verifyTask };

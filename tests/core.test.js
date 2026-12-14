@@ -130,6 +130,21 @@ test('recognises start errors that mean the task cannot be taken', () => {
   assert.equal(classifyStartError(detail), null);
 });
 
+test('start verdict needs a positive sign; silence is only pending', () => {
+  const { classifyStartState } = core;
+  const idlePanel = 'Follow on Instagram\n@dr.shankar_iyer\nREWARD\n$0.002\nACCOUNT\n@awk.wardfellow86\nPLACES LEFT\n3,000\nOpen the profile and follow it\nThe link opens after you start.\nConfirm your follow\nWe check it by ourselves. No screenshot is needed.\nStart · $0.002';
+  const runningPanel = 'Follow on Instagram In progress @nnauto.ua REWARD $0.0023 ACCOUNT @awk.wardfellow86 STARTED Today 16:44 Open the profile and follow it www.instagram.com/nnauto.ua Confirm your follow We check it by ourselves. No screenshot is needed. Check my follow Cancel task Link does not work';
+  const takenPanel = 'Follow on Instagram\nAll places are taken\nSomeone took the last place a moment ago.\nNext task';
+  // the panel still offers Start after the click: a slow site, never success
+  assert.equal(classifyStartState(idlePanel, false), 'pending');
+  assert.equal(classifyStartState('', false), 'pending');
+  // positive signs: the running panel heading or its check/cancel buttons
+  assert.equal(classifyStartState(runningPanel, false), 'started');
+  assert.equal(classifyStartState(idlePanel, true), 'started');
+  // a refusal wins even over a stale running sign
+  assert.equal(classifyStartState(takenPanel, true), 'taken');
+});
+
 test('recognises verification answers', () => {
   const { classifyCheckResult } = core;
   const cases = [

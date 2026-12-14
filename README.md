@@ -27,6 +27,11 @@ Behavior
 - Skips tasks that are not follow tasks, have no target, or have 0 places left.
 - Reads the site's own answer when taking a task: if the last place was just taken, the task was
   closed, or it is already claimed, that id is blacklisted for a while and another task is picked.
+- Never treats silence as success: after clicking Start it waits for the site's verdict (the panel
+  switching to the running task, or a refusal) before opening Instagram. If the answer never
+  arrives, the panel is closed and the id blacklisted instead of following on a task that is not
+  ours; verification also bails out when the panel shows the task was never taken, instead of
+  waiting for a check button that will never appear.
 - If a task is still in progress from an earlier run, it is finished from My tasks first.
 - Starts task, follows target only when not already followed.
 - Treats Diikuti, Mengikuti, Following, Requested, and Diminta as completed Instagram state.
