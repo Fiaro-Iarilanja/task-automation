@@ -165,3 +165,48 @@ test('reads the task detail pane: kind and availability', () => {
   assert.equal(like.places, 0);
   assert.equal(classifyDetail('').follow, false);
 });
+
+test('long break comes due after a random 25-50 completed tasks and lasts 2-5 minutes', () => {
+  const { noteCompletedTask } = core;
+  const rng = seeded(3);
+  const state = {};
+
+  const first = noteCompletedTask(state, rng);
+  assert.equal(first.due, false, 'first task is never enough');
+  assert.equal(first.tasks, 1);
+  assert.ok(first.every >= 25 && first.every <= 50, `plan out of band: ${first.every}`);
+
+  // count up to one before the planned number: never due
+  // (the first call already counted task 1, so this needs every - 2 more)
+  for (let i = 1; i < first.every - 1; i++) {
+    const r = noteCompletedTask(state, rng);
+    assert.equal(r.due, false, `due too early at ${r.tasks}/${r.every}`);
+  }
+
+  // the next completed task is due, inside the 2-5 minute band, and resets the cycle
+  const due = noteCompletedTask(state, rng);
+  assert.equal(due.due, true);
+  assert.equal(due.tasks, due.every);
+  assert.ok(due.ms >= 120000 && due.ms <= 300000, `break out of band: ${due.ms}`);
+  assert.equal(state.tasksSinceLongBreak, 0, 'counter resets after a break');
+  assert.ok(state.longBreakEvery >= 25 && state.longBreakEvery <= 50, 'new plan is redrawn in band');
+
+  // across many cycles every break stays in band and the counter never exceeds the plan
+  let breaks = 0;
+  for (let i = 0; i < 2000; i++) {
+    const r = noteCompletedTask(state, rng);
+    assert.ok(r.tasks <= r.every, `counter ran past the plan: ${r.tasks}/${r.every}`);
+    if (r.due) {
+      breaks += 1;
+      assert.ok(r.ms >= 120000 && r.ms <= 300000, `break out of band: ${r.ms}`);
+      assert.equal(state.tasksSinceLongBreak, 0);
+      assert.ok(state.longBreakEvery >= 25 && state.longBreakEvery <= 50);
+    }
+  }
+  assert.ok(breaks >= 20, `expected many cycles in 2000 tasks, got ${breaks}`);
+
+  // a corrupt plan from an old state file is replaced, not trusted
+  const bad = { longBreakEvery: 3, tasksSinceLongBreak: 2 };
+  const fixed = noteCompletedTask(bad, rng);
+  assert.ok(fixed.every >= 25 && fixed.every <= 50, `corrupt plan not replaced: ${fixed.every}`);
+});

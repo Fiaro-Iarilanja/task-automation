@@ -7,7 +7,7 @@ const { stdin, stdout } = require('node:process');
 const { chromium } = require('playwright');
 const { parseCookieJson, computeWait, readState, writeState, sleep, targetFromTask,
   randInt, humanWait, chance, summarizeRows, pickTask, markDead, pruneDead, isFollowLabel,
-  classifyStartError, classifyCheckResult, classifyDetail } = require('./core');
+  noteCompletedTask, classifyStartError, classifyCheckResult, classifyDetail } = require('./core');
 
 const HOME = path.join(os.homedir(), '.pr-social-cli');
 const STORAGE = path.join(HOME, 'storage-state.json');
@@ -28,6 +28,8 @@ CDP mode attaches to Chrome you opened and logged into manually; no cookie file 
 --max-tasks stops after that many completed tasks (0 = run until stopped).
 Delays are humanized: each wait is randomized around the given value, and a
 randomly chosen task is taken instead of always the top one.
+After every 25-50 completed tasks (a fresh random count each cycle) the worker
+takes a longer break of 2-5 minutes.
 Worker uses visible website UI only. It does not bypass CAPTCHA, challenges, or rate limits.`);
 }
 function ensureHome() { fs.mkdirSync(HOME, { recursive: true }); }
@@ -204,13 +206,25 @@ async function startTask(prPage, task) {
 }
 
 async function doInstagramFollow(context, username, url) {
-  let igPage = context.pages().find(p => new RegExp(`instagram\\.com/${username}/?`, 'i').test(p.url()));
-  if (!igPage) {
-    igPage = await context.newPage();
-    await igPage.goto(url, { waitUntil: 'domcontentloaded' });
+  // Reuse any open Instagram tab and navigate it: creating or switching tabs
+  // makes Chromium request window activation, which yanks the user to the
+  // browser's workspace (Omarchy sets misc:focus_on_activate = true). Plain
+  // navigation of an existing tab never activates the window.
+  let igPage = context.pages().find(p => /instagram\.com/i.test(p.url()));
+  if (!igPage) igPage = await context.newPage();
+  const wanted = String(url).replace(/\/$/, '');
+  // Re-navigate when the URL differs OR when a previous navigation failed and
+  // left a blank shell (URL set, but nothing rendered).
+  const blank = await igPage.evaluate(() => !document.body || document.body.innerText.trim().length < 50)
+    .catch(() => true);
+  if (igPage.url().replace(/\/$/, '') !== wanted || blank) {
+    await igPage.goto(url, { waitUntil: 'domcontentloaded' }).catch(async () => {
+      // One retry: Instagram occasionally stalls the first navigation.
+      await igPage.waitForTimeout(randInt(2000, 4000));
+      await igPage.goto(url, { waitUntil: 'domcontentloaded' });
+    });
   }
   console.log(`Opening Instagram target: ${igPage.url()}`);
-  await igPage.bringToFront();
   await igPage.waitForTimeout(randInt(900, 2100));
   if (/accounts\/login|challenge|checkpoint/i.test(igPage.url())) throw new Error('Instagram session expired or challenge required');
 
@@ -310,7 +324,6 @@ async function resumeActiveTask(prPage, context, verificationDelay) {
   const detail = classifyDetail(await panelText(prPage));
   if (!detail.follow) { await closeDetail(prPage); return { outcome: 'none' }; }
   await doInstagramFollow(context, username, `https://www.instagram.com/${username}/`);
-  await prPage.bringToFront();
   const outcome = await verifyTask(prPage, { id: active.id }, verificationDelay);
   return Object.assign({ id: active.id }, outcome);
 }
@@ -327,7 +340,6 @@ async function completeFollow(prPage, context, task, verificationDelay) {
 
   await doInstagramFollow(context, username, url);
 
-  await prPage.bringToFront();
   return verifyTask(prPage, task, verificationDelay);
 }
 async function worker() {
@@ -346,12 +358,21 @@ async function worker() {
   }
   const existing = context.pages().find(p => /pr\.social/i.test(p.url()));
   const page = existing || await context.newPage();
+  // Create the shared Instagram tab now, at startup: creating a tab mid-run
+  // activates the browser window and yanks the user to its workspace.
+  if (!context.pages().some(p => /instagram\.com/i.test(p.url()))) {
+    const igTab = await context.newPage();
+    await igTab.goto('https://www.instagram.com/', { waitUntil: 'domcontentloaded' }).catch(() => {});
+  }
   if (cdp) console.log(`Attached to Chrome via CDP: ${cdp}`);
   const state = readState(STATE);
   pruneDead(state, Date.now());
+  if (!state.longBreakEvery) state.longBreakEvery = randInt(25, 50);
+  if (!state.tasksSinceLongBreak) state.tasksSinceLongBreak = 0;
+  writeState(STATE, state);
   const maxTasks = Math.max(0, Number(getArg('--max-tasks', 0)) || 0);
   let completed = 0;
-  console.log(`Worker started. Delay: ${delay} ms, verification delay: ${verificationDelay} ms (both randomized).${maxTasks ? ` Stopping after ${maxTasks} task(s).` : ''} Stop with Ctrl+C.`);
+  console.log(`Worker started. Delay: ${delay} ms, verification delay: ${verificationDelay} ms (both randomized). Long break of 2-5 min after every ${state.tasksSinceLongBreak}/${state.longBreakEvery} tasks so far.${maxTasks ? ` Stopping after ${maxTasks} task(s).` : ''} Stop with Ctrl+C.`);
 
   // Turns a task outcome into state changes and the next thing the loop should do.
   const record = (taskId, result) => {
@@ -379,6 +400,19 @@ async function worker() {
     writeState(STATE, state);
     console.error(`Task ${taskId} failed: ${result.reason || 'unknown'}`);
     return 'failed';
+  };
+
+  // Counts a completed task toward the structured long break and takes the
+  // 2-5 minute rest when the random 25-50 task count is reached.
+  const longBreakIfNeeded = async () => {
+    const plan = noteCompletedTask(state);
+    writeState(STATE, state);
+    if (!plan.due) return false;
+    const mins = Math.round((plan.ms / 60000) * 10) / 10;
+    console.log(`Long break: ${plan.tasks} tasks done (one is planned every ${plan.every}); resting ${mins} min.`);
+    await sleep(plan.ms);
+    console.log('Long break over, resuming.');
+    return true;
   };
 
   try {
@@ -413,6 +447,7 @@ async function worker() {
 
       const status = record(task.id, result);
       if (status === 'stop') { console.log('Reached --max-tasks, stopping.'); break; }
+      if (status === 'done') await longBreakIfNeeded();
       if (status === 'skipped') { await sleep(randInt(1500, 4500)); continue; }
       if (status === 'failed') { await sleep(humanWait(delay)); continue; }
       if (status === 'blocked') {
@@ -427,7 +462,11 @@ async function worker() {
           }
           const resumedStatus = record(resumed.id || task.id, resumed);
           if (resumedStatus === 'stop') { console.log('Reached --max-tasks, stopping.'); break; }
-          if (resumedStatus === 'done' || resumedStatus === 'skipped') { await sleep(randInt(2500, 6000)); continue; }
+          if (resumedStatus === 'done') {
+            if (!(await longBreakIfNeeded())) await sleep(randInt(2500, 6000));
+            continue;
+          }
+          if (resumedStatus === 'skipped') { await sleep(randInt(2500, 6000)); continue; }
         }
         await sleep(humanWait(result.reason === 'in-progress' ? 60000 : 120000, Math.random, 0.2, 0.5));
       }

@@ -140,6 +140,28 @@ function pickTask(rows, state, now = Date.now(), rng = Math.random) {
   return eligible[randInt(0, eligible.length - 1, rng)];
 }
 
+// ---------- structured long break -------------------------------------------------------
+// Small pauses happen between every task and before every verification attempt.
+// On top of that, after a random number of completed tasks (25-50, redrawn after
+// each break) the worker takes a real rest of 2-5 minutes.
+// The count lives in the worker state, so a restart does not reset it.
+// Mutates state.tasksSinceLongBreak / state.longBreakEvery and returns whether
+// a break is due now, plus its length in ms.
+function noteCompletedTask(state, rng = Math.random) {
+  if (!state || typeof state !== 'object') return { due: false, tasks: 0, every: 0, ms: 0 };
+  if (!state.longBreakEvery || state.longBreakEvery < 25 || state.longBreakEvery > 50) {
+    state.longBreakEvery = randInt(25, 50, rng);
+  }
+  state.tasksSinceLongBreak = (state.tasksSinceLongBreak || 0) + 1;
+  const tasks = state.tasksSinceLongBreak;
+  const every = state.longBreakEvery;
+  if (tasks < every) return { due: false, tasks, every, ms: 0 };
+  const ms = randInt(120000, 300000, rng); // 2-5 minutes
+  state.tasksSinceLongBreak = 0;
+  state.longBreakEvery = randInt(25, 50, rng);
+  return { due: true, tasks, every, ms };
+}
+
 // ---------- site messages (English + Indonesian) ----------------------------------------
 const START_ERRORS = [
   ['taken', /all places are taken|someone took the last place|task is fully claimed|semua slot sudah terisi|slot terakhir baru saja diambil|все места заняты/i],
@@ -189,7 +211,7 @@ function classifyDetail(text) {
 module.exports = {
   parseCookieJson, selectInstagramFollowTask, computeWait, readState, writeState, sleep, targetFromTask,
   randInt, humanWait, chance,
-  parsePlacesLeft, isFollowLabel, classifyTaskRow, summarizeRows, pickTask,
+  parsePlacesLeft, isFollowLabel, classifyTaskRow, summarizeRows, pickTask, noteCompletedTask,
   markDead, pruneDead, isDead,
   classifyStartError, classifyCheckResult, classifyDetail
 };

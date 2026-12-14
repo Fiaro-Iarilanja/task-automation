@@ -35,8 +35,15 @@ Behavior
 - Retries verification up to nine times while the task stays active.
 - Every wait is humanized: delays are randomized around the configured value, plus an occasional
   longer break, so a run does not behave like a metronome.
+- Small pauses run between tasks and before every verification attempt. On top of that, after a
+  random 25-50 completed tasks the worker rests for a random 2-5 minutes (the count lives in
+  worker-state.json, so restarting the worker does not reset it).
 - Site limits (hourly/daily), a paused network or a restricted account pause task taking instead of
   failing in a loop.
+- Never steals focus: the worker reuses one Instagram tab and navigates it instead of opening or
+  switching tabs, because tab creation/switching makes the browser request window activation and
+  yank the user to the browser's workspace (Omarchy sets misc:focus_on_activate = true). All tabs
+  are created once at startup; mid-run only page navigation happens, which never activates a window.
 
 Parameters
 
@@ -46,6 +53,8 @@ Parameters
   Recommended 15000 or higher. Randomized by about -25% to +70%.
 - --max-tasks: stop after that many completed tasks. 0 (default) runs until stopped. Useful for a
   controlled test run: node src/cli.js worker --cdp http://127.0.0.1:9222 --max-tasks 1
+- Long break: after every 25-50 completed tasks (a fresh random count is drawn after each break)
+  the worker rests for a random 2-5 minutes. The counter is persisted in worker-state.json.
 
 Test
 
